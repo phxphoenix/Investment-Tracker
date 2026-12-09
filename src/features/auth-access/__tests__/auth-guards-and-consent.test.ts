@@ -11,6 +11,7 @@ import {
   IMPERSONATION_COOKIE_NAME,
   resolveAdminPrincipal,
   resolvePortfolioPrincipal,
+  resolveSessionFromHeaders,
   signImpersonationCookie,
   verifyImpersonationCookie,
 } from "@/lib/auth-guards";
@@ -21,7 +22,7 @@ import {
   hashSupportConsentToken,
   revokeSupportConsent,
 } from "@/features/auth-access/server/consent-service";
-import { proxy } from "@/proxy";
+import { buildSafeCallbackUrlFromPath, proxy } from "@/proxy";
 
 describe("Impersonation cookie signing, auth guards & consent boundaries (AC-3, AC-25, AC-27)", () => {
   const testSecret = "super-secret-testing-key-for-hmac-32chars";
@@ -327,10 +328,27 @@ describe("Next.js 16 proxy.ts cookie-level routing guard", () => {
     expect(location).toContain("callbackUrl=%2Fsettings%2Fsecurity%3Ftab%3Dconsent");
   });
 
+  it("returns null from resolveSessionFromHeaders when no session cookie is present even if BETTER_AUTH_SECRET is unset (DEF-1)", async () => {
+    vi.stubEnv("BETTER_AUTH_SECRET", "");
+    delete process.env.BETTER_AUTH_SECRET;
+    await expect(resolveSessionFromHeaders(new Headers())).resolves.toBeNull();
+    await expect(
+      resolveSessionFromHeaders(new Headers({ cookie: "other_cookie=abc" })),
+    ).resolves.toBeNull();
+  });
+
   it("allows public /login, /register, and /api/auth/* routes without session cookie", () => {
     expect(proxy(new NextRequest("http://localhost:3000/login")).status).toBe(200);
     expect(proxy(new NextRequest("http://localhost:3000/register")).status).toBe(200);
     expect(proxy(new NextRequest("http://localhost:3000/api/health")).status).toBe(200);
+  });
+
+  it("rejects backslash open-redirect paths like /\\evil.com in proxy callbackUrl", () => {
+    expect(buildSafeCallbackUrlFromPath("/\\evil.com")).toBe("/dashboard");
+    expect(buildSafeCallbackUrlFromPath("//evil.com")).toBe("/dashboard");
+    expect(buildSafeCallbackUrlFromPath("/dashboard?tab=overview")).toBe(
+      "/dashboard?tab=overview",
+    );
   });
 });
 

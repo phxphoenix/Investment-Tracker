@@ -1,4 +1,4 @@
-import type { ZodType, ZodTypeDef } from "zod";
+import type { ZodType } from "zod";
 import { UuidSchema } from "@/contracts/common";
 import { requireAdmin, type AdminPrincipal } from "@/lib/auth-guards";
 import { AppError, problemResponse, validationError } from "@/lib/errors";
@@ -62,7 +62,7 @@ export function parseUuidPathParam(value: string, label = "id"): string {
 
 export async function parseJsonBody<T>(
   request: Request,
-  schema: ZodType<T, ZodTypeDef, unknown>,
+  schema: ZodType<T>,
   errorDetail = "Request payload validation failed.",
   allowEmptyObject = false,
 ): Promise<T> {

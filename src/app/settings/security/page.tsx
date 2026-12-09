@@ -10,6 +10,9 @@ export default async function SecuritySettingsPage() {
   if (!user) {
     redirect("/login?callbackUrl=%2Fsettings%2Fsecurity");
   }
+  if (user.status !== "ACTIVE") {
+    redirect("/login?error=suspended");
+  }
 
   const initialConsents =
     user.role === "USER" ? await listSupportConsents(user.id) : [];

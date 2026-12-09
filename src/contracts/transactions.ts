@@ -44,14 +44,14 @@ export const CreateTransactionInputSchema = z
   .superRefine((val, ctx) => {
     if (val.type === "SPLIT" && !val.splitRatio) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: "custom",
         path: ["splitRatio"],
         message: "splitRatio is required for SPLIT transactions",
       });
     }
     if ((val.type === "BUY" || val.type === "SELL") && d(val.quantity).lte(ZERO)) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: "custom",
         path: ["quantity"],
         message: "quantity must be greater than 0 for BUY and SELL transactions",
       });

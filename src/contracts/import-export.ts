@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { UuidSchema } from "./common";
+import { CurrencyCodeSchema, UuidSchema } from "./common";
 import type { FxResolutionSource, TransactionType } from "./transactions";
 
 export const ImportPresetSchema = z.enum([
@@ -78,7 +78,7 @@ export const ImportCommitCandidateSchema = z.object({
   instrumentId: UuidSchema,
   quantity: z.string(),
   unitPrice: z.string(),
-  currency: z.string().length(3),
+  currency: CurrencyCodeSchema,
   fxRateToPln: z.string(),
   fxSource: z.enum(["NBP_TABLE_A", "NBP_CARRY_FORWARD", "MANUAL", "IDENTITY_PLN"]),
   fee: z.string(),

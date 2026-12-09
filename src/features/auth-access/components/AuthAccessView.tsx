@@ -12,7 +12,7 @@ export interface AuthAccessViewProps {
 }
 
 function getSafeRedirectPath(raw: string | null): string {
-  if (!raw || !raw.startsWith("/") || raw.startsWith("//")) {
+  if (!raw || !raw.startsWith("/") || raw.startsWith("//") || raw.startsWith("/\\")) {
     return "/dashboard";
   }
   return raw;

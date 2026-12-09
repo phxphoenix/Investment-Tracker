@@ -8,7 +8,23 @@ export const dynamic = "force-dynamic";
 
 const REGISTER_WINDOW_MS = 60_000;
 const REGISTER_MAX_ATTEMPTS = 10;
+const REGISTER_MAX_TRACKED_IPS = 10_000;
 const registerAttempts = new Map<string, { count: number; resetAt: number }>();
+
+function pruneRegisterAttempts(now: number): void {
+  for (const [key, entry] of registerAttempts) {
+    if (entry.resetAt <= now) {
+      registerAttempts.delete(key);
+    }
+  }
+  while (registerAttempts.size >= REGISTER_MAX_TRACKED_IPS) {
+    const oldestKey = registerAttempts.keys().next().value;
+    if (oldestKey === undefined) {
+      break;
+    }
+    registerAttempts.delete(oldestKey);
+  }
+}
 
 function checkRegisterRateLimit(ipHash: string): void {
   if (process.env.NODE_ENV === "test") {
@@ -17,6 +33,9 @@ function checkRegisterRateLimit(ipHash: string): void {
   const now = Date.now();
   const current = registerAttempts.get(ipHash);
   if (!current || current.resetAt <= now) {
+    if (registerAttempts.size >= REGISTER_MAX_TRACKED_IPS) {
+      pruneRegisterAttempts(now);
+    }
     registerAttempts.set(ipHash, { count: 1, resetAt: now + REGISTER_WINDOW_MS });
     return;
   }

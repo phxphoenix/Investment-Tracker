@@ -7,6 +7,8 @@ import { Pool } from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import * as schema from "@/db/schema";
 import { withTenantTransactionOn } from "@/db/rls";
+import { ImportCommitInputSchema } from "@/contracts/import-export";
+import { computeCanonicalDedupHash as computeManualDedupHash } from "@/features/transaction-ledger/server/dedup";
 import {
   commitImportForUser,
   previewImportForUser,
@@ -180,6 +182,240 @@ describe("Import/Export API Route Guardrails & Validation (AC-15, AC-16, AC-25)"
       }),
     );
     expect(res.status).toBe(422);
+  });
+
+  it("rejects > 10 MB payload (413) and > 5000 rows array (422) BEFORE calling ImportCommitInputSchema.safeParse (GHSA-mrhx-c7xc-m3w5)", async () => {
+    requirePortfolioPrincipalMock.mockResolvedValue({
+      tenantUserId: "11111111-1111-4111-8111-111111111111",
+      actorUserId: "11111111-1111-4111-8111-111111111111",
+      actorEmail: "user@example.com",
+      actorRole: "USER",
+      isImpersonated: false,
+      consentId: null,
+      targetEmail: null,
+      impersonationExpiresAt: null,
+    });
+
+    const safeParseSpy = vi.spyOn(ImportCommitInputSchema, "safeParse");
+
+    // 1. Oversized Content-Length / body (> 10 MB) -> 413 before JSON.parse / Zod
+    const oversizedBody = "x".repeat(10 * 1024 * 1024 + 32);
+    const largeRes = await importCommitRoute(
+      new Request("http://localhost/api/import/commit", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: oversizedBody,
+      }),
+    );
+    expect(largeRes.status).toBe(413);
+    expect(safeParseSpy).not.toHaveBeenCalled();
+
+    // 2. Array with 5001 malformed items -> 422 fast-fail before Zod safeParse
+    const oversizedRows = Array.from({ length: 5001 }, () => ({ bad: true }));
+    const tooManyRowsRes = await importCommitRoute(
+      new Request("http://localhost/api/import/commit", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          preset: "UNIVERSAL_CSV",
+          filename: "huge.csv",
+          rows: oversizedRows,
+        }),
+      }),
+    );
+    expect(tooManyRowsRes.status).toBe(422);
+    expect(safeParseSpy).not.toHaveBeenCalled();
+    safeParseSpy.mockRestore();
+  });
+
+  it("unifies manual and import dedupHash, ignores tampered client dedupHash, and clamps PLN fxRateToPln (DEF-2)", async () => {
+    const userId = randomUUID();
+    const instId = randomUUID();
+    const accountId = randomUUID();
+    const batchId = randomUUID();
+    const executedAt = "2026-06-18T11:02:00.000Z";
+
+    const manualHash = computeManualDedupHash({
+      accountName: "mBank IKE",
+      executedAt,
+      type: "BUY",
+      ticker: "CDR.WA",
+      mic: "XWAR",
+      quantity: "5",
+      unitPrice: "174.2",
+      currency: "PLN",
+      fee: "4.9",
+      splitRatio: null,
+    });
+
+    const insertedPayloads: Array<Record<string, unknown>> = [];
+    const existingRows: Array<Record<string, unknown>> = [];
+
+    const mockTx = {
+      execute: vi.fn(async () => ({ rows: [] })),
+      select: vi.fn(() => ({
+        from: vi.fn((table: unknown) => {
+          if (table === schema.instruments) {
+            return {
+              where: vi.fn(async () => [{ id: instId, ticker: "CDR.WA" }]),
+              then: (resolve: (val: unknown) => void) =>
+                resolve([
+                  {
+                    id: instId,
+                    isin: null,
+                    ticker: "CDR.WA",
+                    mic: "XWAR",
+                    currency: "PLN",
+                  },
+                ]),
+            };
+          }
+          if (table === schema.brokerAccounts) {
+            return {
+              where: vi.fn(async () => [{ id: accountId, normalizedName: "mbank ike" }]),
+            };
+          }
+          return {
+            innerJoin: vi.fn(() => ({
+              innerJoin: vi.fn(() => ({
+                where: vi.fn(async () => existingRows),
+              })),
+            })),
+            where: vi.fn(async () => existingRows),
+          };
+        }),
+      })),
+      insert: vi.fn((table: unknown) => ({
+        values: vi.fn((vals: unknown) => {
+          if (table === schema.brokerAccounts) {
+            return { onConflictDoNothing: vi.fn(async () => []) };
+          }
+          if (table === schema.importBatches) {
+            return { returning: vi.fn(async () => [{ id: batchId }]) };
+          }
+          if (table === schema.transactions) {
+            const rows = Array.isArray(vals) ? vals : [vals];
+            insertedPayloads.push(...(rows as Array<Record<string, unknown>>));
+            return {
+              onConflictDoNothing: vi.fn(() => ({
+                returning: vi.fn(async () =>
+                  rows.map((_, i) => ({ id: `tx-${i}` })),
+                ),
+              })),
+            };
+          }
+          return {};
+        }),
+      })),
+      update: vi.fn(() => ({
+        set: vi.fn(() => ({
+          where: vi.fn(async () => []),
+        })),
+      })),
+    };
+
+    const mockDb = {
+      transaction: vi.fn(async (cb: (tx: unknown) => Promise<unknown>) => cb(mockTx)),
+    } as unknown as Parameters<typeof previewImportForUser>[2] extends { executor?: infer E }
+      ? NonNullable<E>
+      : never;
+
+    const csvContent = [
+      "executed_at,account_name,type,isin,ticker,mic,quantity,unit_price,currency,fx_rate_to_pln,fx_source,fee,split_ratio,notes",
+      `${executedAt},mBank IKE,BUY,,CDR.WA,XWAR,5,174.2,PLN,1,IDENTITY_PLN,4.9,,Test`,
+    ].join("\n");
+
+    const preview = await previewImportForUser(
+      userId,
+      {
+        preset: "UNIVERSAL_CSV",
+        filename: "test.csv",
+        mimeType: "text/csv",
+        buffer: Buffer.from(csvContent, "utf8"),
+      },
+      { executor: mockDb },
+    );
+
+    expect(preview.rows[0]?.dedupHash).toBe(manualHash);
+
+    // Tamper client dedupHash and PLN fxRateToPln on commit
+    const commitRes = await commitImportForUser(
+      userId,
+      {
+        preset: "UNIVERSAL_CSV",
+        filename: "test.csv",
+        rows: [
+          {
+            lineNumber: 2,
+            accountName: "mBank IKE",
+            executedAt,
+            type: "BUY",
+            instrumentId: instId,
+            quantity: "5",
+            unitPrice: "174.2",
+            currency: "PLN",
+            fxRateToPln: "9.99999999",
+            fxSource: "MANUAL",
+            fee: "4.9",
+            dedupHash: "tampered-client-hash-0000000000000000",
+          },
+        ],
+      },
+      { executor: mockDb },
+    );
+
+    expect(commitRes.insertedRows).toBe(1);
+    expect(insertedPayloads).toHaveLength(1);
+    expect(insertedPayloads[0]?.dedupHash).toBe(manualHash);
+    expect(insertedPayloads[0]?.fxRateToPln).toBe("1.00000000");
+    expect(insertedPayloads[0]?.fxSource).toBe("IDENTITY_PLN");
+
+    // Now simulate existing manual transaction with manualHash: second commit with tampered hash must deduplicate
+    existingRows.push({
+      id: randomUUID(),
+      accountId,
+      accountName: "mBank IKE",
+      instrumentId: instId,
+      ticker: "CDR.WA",
+      type: "BUY",
+      executedAt: new Date(executedAt),
+      createdAt: new Date(executedAt),
+      quantity: "5.00000000",
+      unitPrice: "174.20000000",
+      currency: "PLN",
+      fxRateToPln: "1.00000000",
+      fee: "4.90000000",
+      splitRatio: null,
+      dedupHash: manualHash,
+    });
+
+    const dupCommitRes = await commitImportForUser(
+      userId,
+      {
+        preset: "UNIVERSAL_CSV",
+        filename: "test.csv",
+        rows: [
+          {
+            lineNumber: 2,
+            accountName: "mBank IKE",
+            executedAt,
+            type: "BUY",
+            instrumentId: instId,
+            quantity: "5",
+            unitPrice: "174.2",
+            currency: "PLN",
+            fxRateToPln: "1.00000000",
+            fxSource: "IDENTITY_PLN",
+            fee: "4.9",
+            dedupHash: "another-tampered-hash-111111111111111",
+          },
+        ],
+      },
+      { executor: mockDb },
+    );
+
+    expect(dupCommitRes.insertedRows).toBe(0);
+    expect(dupCommitRes.duplicateRows).toBe(1);
   });
 });
 

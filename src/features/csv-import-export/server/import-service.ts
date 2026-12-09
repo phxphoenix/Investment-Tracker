@@ -236,17 +236,16 @@ export async function previewImportForUser(
         let resolvedFxRateToPln = effectiveCandidate.fxRateToPln;
         let resolvedFxSource: FxResolutionSource | undefined =
           effectiveCandidate.fxSource;
+        const normalizedCurrency = effectiveCandidate.currency.trim().toUpperCase();
 
-        if (resolvedFxRateToPln) {
-          resolvedFxSource =
-            resolvedFxSource ??
-            (effectiveCandidate.currency === "PLN" ? "IDENTITY_PLN" : "MANUAL");
-        } else if (effectiveCandidate.currency === "PLN") {
+        if (normalizedCurrency === "PLN") {
           resolvedFxRateToPln = "1.00000000";
           resolvedFxSource = "IDENTITY_PLN";
+        } else if (resolvedFxRateToPln) {
+          resolvedFxSource = resolvedFxSource ?? "MANUAL";
         } else {
           const dateYmd = effectiveCandidate.executedAt.slice(0, 10);
-          const memoKey = `${effectiveCandidate.currency}::${dateYmd}`;
+          const memoKey = `${normalizedCurrency}::${dateYmd}`;
           const cachedMemo = fxMemo.get(memoKey);
           if (cachedMemo) {
             resolvedFxRateToPln = cachedMemo.rateToPln;
@@ -255,7 +254,7 @@ export async function previewImportForUser(
             try {
               const resolved = await resolveFxRateForDate(
                 tx,
-                effectiveCandidate.currency,
+                normalizedCurrency,
                 dateYmd,
                 { fetchIfMissing: true },
               );
@@ -269,7 +268,7 @@ export async function previewImportForUser(
               const msg =
                 err instanceof AppError
                   ? err.detail
-                  : `Failed to resolve ${effectiveCandidate.currency}/PLN FX rate for ${dateYmd} on line ${effectiveCandidate.lineNumber}`;
+                  : `Failed to resolve ${normalizedCurrency}/PLN FX rate for ${dateYmd} on line ${effectiveCandidate.lineNumber}`;
               combinedErrors.push({
                 lineNumber: effectiveCandidate.lineNumber,
                 field: "fxRateToPln",
@@ -286,13 +285,26 @@ export async function previewImportForUser(
           }
         }
 
+        const canonicalDedupHash = computeCanonicalDedupHash({
+          executedAt: effectiveCandidate.executedAt,
+          accountName: effectiveCandidate.accountName,
+          type: effectiveCandidate.type,
+          ticker: inst.ticker,
+          quantity: effectiveCandidate.quantity,
+          unitPrice: effectiveCandidate.unitPrice,
+          currency: normalizedCurrency,
+          fee: effectiveCandidate.fee,
+          splitRatio: effectiveCandidate.splitRatio,
+        });
+
         const isDuplicate =
-          existingHashes.has(effectiveCandidate.dedupHash) ||
-          seenHashesInUpload.has(effectiveCandidate.dedupHash);
-        seenHashesInUpload.add(effectiveCandidate.dedupHash);
+          existingHashes.has(canonicalDedupHash) ||
+          seenHashesInUpload.has(canonicalDedupHash);
+        seenHashesInUpload.add(canonicalDedupHash);
 
         previewRows.push({
           ...effectiveCandidate,
+          dedupHash: canonicalDedupHash,
           instrumentId: inst.id,
           resolvedFxRateToPln,
           resolvedFxSource,
@@ -387,13 +399,14 @@ export async function commitImportForUser(
     const run = async (tx: DbTransaction): Promise<ImportCommitResponseDto> => {
       const uniqueInstrumentIds = [...new Set(input.rows.map((r) => r.instrumentId))];
       const validInstruments = await tx
-        .select({ id: instruments.id })
+        .select({ id: instruments.id, ticker: instruments.ticker })
         .from(instruments)
         .where(inArray(instruments.id, uniqueInstrumentIds));
 
       if (validInstruments.length !== uniqueInstrumentIds.length) {
         throw validationError("One or more referenced instruments do not exist.");
       }
+      const instrumentById = new Map(validInstruments.map((i) => [i.id, i]));
 
       // Ensure logical broker accounts exist for all imported rows
       const accountNames = [...new Set(input.rows.map((r) => r.accountName.trim()))];
@@ -431,12 +444,14 @@ export async function commitImportForUser(
         accountRows.map((a) => [a.normalizedName, a.id]),
       );
 
-      // Load existing user transactions for deduplication and chronological WAC oversell validation
+      // Load existing user transactions joined with accounts & instruments for canonical deduplication + WAC validation
       const existingTxRows = await tx
         .select({
           id: transactions.id,
           accountId: transactions.accountId,
+          accountName: brokerAccounts.name,
           instrumentId: transactions.instrumentId,
+          ticker: instruments.ticker,
           type: transactions.type,
           executedAt: transactions.executedAt,
           createdAt: transactions.createdAt,
@@ -449,9 +464,27 @@ export async function commitImportForUser(
           dedupHash: transactions.dedupHash,
         })
         .from(transactions)
+        .innerJoin(brokerAccounts, eq(transactions.accountId, brokerAccounts.id))
+        .innerJoin(instruments, eq(transactions.instrumentId, instruments.id))
         .where(eq(transactions.userId, userId));
 
-      const existingHashes = new Set(existingTxRows.map((r) => r.dedupHash));
+      const existingHashes = new Set<string>();
+      for (const r of existingTxRows) {
+        existingHashes.add(r.dedupHash);
+        existingHashes.add(
+          computeCanonicalDedupHash({
+            executedAt: r.executedAt,
+            accountName: r.accountName,
+            type: r.type,
+            ticker: r.ticker,
+            quantity: r.quantity,
+            unitPrice: r.unitPrice,
+            currency: r.currency,
+            fee: r.fee,
+            splitRatio: r.splitRatio,
+          }),
+        );
+      }
       const seenPayloadHashes = new Set<string>();
 
       const normalizedNewRows: Array<{
@@ -472,14 +505,14 @@ export async function commitImportForUser(
       }> = [];
 
       for (const row of input.rows) {
-        if (existingHashes.has(row.dedupHash) || seenPayloadHashes.has(row.dedupHash)) {
-          continue;
-        }
-        seenPayloadHashes.add(row.dedupHash);
-
         const accountId = accountIdByNorm.get(row.accountName.trim().toLowerCase());
         if (!accountId) {
           throw validationError(`Failed to resolve logical account "${row.accountName}".`);
+        }
+
+        const inst = instrumentById.get(row.instrumentId);
+        if (!inst) {
+          throw validationError(`Failed to resolve instrument "${row.instrumentId}".`);
         }
 
         const qty = normalizeCommitDecimal(
@@ -492,11 +525,17 @@ export async function commitImportForUser(
           `/rows/${row.lineNumber}/unitPrice`,
           false,
         );
-        const fxRate = normalizeCommitDecimal(
-          row.fxRateToPln,
-          `/rows/${row.lineNumber}/fxRateToPln`,
-          true,
-        );
+        const normalizedCurrency = row.currency.trim().toUpperCase();
+        const fxRate =
+          normalizedCurrency === "PLN"
+            ? "1.00000000"
+            : normalizeCommitDecimal(
+                row.fxRateToPln,
+                `/rows/${row.lineNumber}/fxRateToPln`,
+                true,
+              );
+        const fxSource =
+          normalizedCurrency === "PLN" ? "IDENTITY_PLN" : row.fxSource;
         const fee = normalizeCommitDecimal(
           row.fee || "0",
           `/rows/${row.lineNumber}/fee`,
@@ -511,6 +550,27 @@ export async function commitImportForUser(
               )
             : null;
 
+        // Always recompute canonical dedupHash server-side (ignoring client-supplied row.dedupHash)
+        const serverDedupHash = computeCanonicalDedupHash({
+          executedAt: row.executedAt,
+          accountName: row.accountName,
+          type: row.type,
+          ticker: inst.ticker,
+          quantity: qty,
+          unitPrice,
+          currency: normalizedCurrency,
+          fee,
+          splitRatio,
+        });
+
+        if (
+          existingHashes.has(serverDedupHash) ||
+          seenPayloadHashes.has(serverDedupHash)
+        ) {
+          continue;
+        }
+        seenPayloadHashes.add(serverDedupHash);
+
         normalizedNewRows.push({
           accountId,
           accountName: row.accountName.trim(),
@@ -519,12 +579,12 @@ export async function commitImportForUser(
           executedAt: new Date(row.executedAt),
           quantity: qty,
           unitPrice,
-          currency: row.currency.trim().toUpperCase(),
+          currency: normalizedCurrency,
           fxRateToPln: fxRate,
-          fxSource: row.fxSource,
+          fxSource,
           fee,
           splitRatio,
-          dedupHash: row.dedupHash,
+          dedupHash: serverDedupHash,
           notes: row.notes ?? null,
         });
       }

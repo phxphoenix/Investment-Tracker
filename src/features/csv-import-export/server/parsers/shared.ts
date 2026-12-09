@@ -4,6 +4,7 @@ import type { ImportRowError, ParsedLedgerCandidate } from "@/contracts/import-e
 import type { FxResolutionSource, TransactionType } from "@/contracts/transactions";
 import { ZERO, d, formatFixed8 } from "@/lib/decimal";
 import { computeCanonicalDedupHash } from "../dedup";
+import { assertSafeZipArchiveSize } from "../upload-guard";
 
 export interface RawTableRow {
   lineNumber: number;
@@ -134,6 +135,7 @@ export interface WorkbookSheetData {
 }
 
 export async function readXlsxSheets(fileBuffer: Buffer): Promise<WorkbookSheetData[]> {
+  assertSafeZipArchiveSize(fileBuffer);
   const workbook = new ExcelJS.Workbook();
   // Cast to satisfy exceljs Buffer typing on Node 22 @types/node
   await workbook.xlsx.load(fileBuffer as unknown as Parameters<typeof workbook.xlsx.load>[0]);

@@ -338,33 +338,39 @@ export async function runMarketSync(
     let fxFailed = 0;
     const fxErrors: string[] = [];
 
-    for (const currency of [...currencies].sort()) {
-      try {
-        const fetched = await fxAdapter.fetchRatesForDateRange(
-          currency,
-          startDate,
-          endDate,
-          options?.signal,
-        );
-        if (fetched.length > 0) {
-          const inserted = await store.upsertFxRates(
-            fetched.map((r) => ({
-              currencyPair: `${currency}/PLN`,
-              rateDate: r.rateDate,
-              rate: r.rate,
-              source: r.source,
-            })),
-          );
-          fxRatesUpserted += inserted;
+    await withSpan(
+      "worker.nbp_fx_sync",
+      { currenciesCount: currencies.size },
+      async () => {
+        for (const currency of [...currencies].sort()) {
+          try {
+            const fetched = await fxAdapter.fetchRatesForDateRange(
+              currency,
+              startDate,
+              endDate,
+              options?.signal,
+            );
+            if (fetched.length > 0) {
+              const inserted = await store.upsertFxRates(
+                fetched.map((r) => ({
+                  currencyPair: `${currency}/PLN`,
+                  rateDate: r.rateDate,
+                  rate: r.rate,
+                  source: r.source,
+                })),
+              );
+              fxRatesUpserted += inserted;
+            }
+            fxSucceeded += 1;
+          } catch (error) {
+            fxFailed += 1;
+            fxErrors.push(
+              `${currency}: ${error instanceof Error ? error.message : "NBP sync failed"}`,
+            );
+          }
         }
-        fxSucceeded += 1;
-      } catch (error) {
-        fxFailed += 1;
-        fxErrors.push(
-          `${currency}: ${error instanceof Error ? error.message : "NBP sync failed"}`,
-        );
-      }
-    }
+      },
+    );
 
     const fxLog: SyncLogInput = {
       provider: "nbp-table-a",
@@ -379,6 +385,10 @@ export async function runMarketSync(
     };
     await store.insertSyncLog(fxLog);
     logs.push(fxLog);
+
+    appMetrics.marketStaleInstrumentsCount.add(quotesFailed, {
+      targetsCount: uniqueTargets.length,
+    });
 
     logger.info(
       {

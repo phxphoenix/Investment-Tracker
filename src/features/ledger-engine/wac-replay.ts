@@ -6,6 +6,7 @@ import {
   type DecimalInstance,
 } from "@/lib/decimal";
 import { AppError, validationError } from "@/lib/errors";
+import { withSyncSpan } from "@/lib/telemetry";
 
 export interface LedgerTransactionInput {
   id: string;
@@ -267,95 +268,101 @@ function applyCashflow(
 export function replayLedgerPositions(
   transactions: readonly LedgerTransactionInput[],
 ): LedgerPositionState[] {
-  const ordered = sortTransactionsChronologically(transactions);
-  const buckets = new Map<string, InternalBucket>();
+  return withSyncSpan(
+    "ledger.wac_replay",
+    { transactionCount: transactions.length },
+    () => {
+      const ordered = sortTransactionsChronologically(transactions);
+      const buckets = new Map<string, InternalBucket>();
 
-  for (const tx of ordered) {
-    const key = `${tx.accountId}::${tx.instrumentId}`;
-    let bucket = buckets.get(key);
-    if (!bucket) {
-      bucket = {
-        accountId: tx.accountId,
-        accountName: tx.accountName ?? "",
-        instrumentId: tx.instrumentId,
-        currency: tx.currency.trim().toUpperCase(),
-        heldQty: ZERO,
-        costBasisNative: ZERO,
-        costBasisPln: ZERO,
-        realizedCapitalPnlPln: ZERO,
-        realizedPriceReturnPln: ZERO,
-        realizedFxImpactPln: ZERO,
-        realizedCashflowNative: ZERO,
-        realizedCashflowPln: ZERO,
-        dividendGrossPln: ZERO,
-        whtPln: ZERO,
-        standaloneFeesPln: ZERO,
-        lastExecutedAt: null,
-      };
-      buckets.set(key, bucket);
-    }
+      for (const tx of ordered) {
+        const key = `${tx.accountId}::${tx.instrumentId}`;
+        let bucket = buckets.get(key);
+        if (!bucket) {
+          bucket = {
+            accountId: tx.accountId,
+            accountName: tx.accountName ?? "",
+            instrumentId: tx.instrumentId,
+            currency: tx.currency.trim().toUpperCase(),
+            heldQty: ZERO,
+            costBasisNative: ZERO,
+            costBasisPln: ZERO,
+            realizedCapitalPnlPln: ZERO,
+            realizedPriceReturnPln: ZERO,
+            realizedFxImpactPln: ZERO,
+            realizedCashflowNative: ZERO,
+            realizedCashflowPln: ZERO,
+            dividendGrossPln: ZERO,
+            whtPln: ZERO,
+            standaloneFeesPln: ZERO,
+            lastExecutedAt: null,
+          };
+          buckets.set(key, bucket);
+        }
 
-    const qty = parseNonNegativeDecimal(tx.quantity, "/quantity");
-    const unitPrice = parseNonNegativeDecimal(tx.unitPrice, "/unitPrice");
-    const fee = parseNonNegativeDecimal(tx.fee, "/fee");
-    const fx = parsePositiveDecimal(tx.fxRateToPln, "/fxRateToPln");
-    const executedDate = toDate(tx.executedAt);
+        const qty = parseNonNegativeDecimal(tx.quantity, "/quantity");
+        const unitPrice = parseNonNegativeDecimal(tx.unitPrice, "/unitPrice");
+        const fee = parseNonNegativeDecimal(tx.fee, "/fee");
+        const fx = parsePositiveDecimal(tx.fxRateToPln, "/fxRateToPln");
+        const executedDate = toDate(tx.executedAt);
 
-    switch (tx.type) {
-      case "BUY":
-        applyBuy(bucket, qty, unitPrice, fee, fx);
-        break;
-      case "SELL":
-        applySell(bucket, tx, qty, unitPrice, fee, fx);
-        break;
-      case "SPLIT":
-        applySplit(bucket, tx.splitRatio);
-        break;
-      case "DIVIDEND":
-      case "WHT":
-      case "FEE":
-        applyCashflow(bucket, tx.type, qty, unitPrice, fee, fx);
-        break;
-    }
+        switch (tx.type) {
+          case "BUY":
+            applyBuy(bucket, qty, unitPrice, fee, fx);
+            break;
+          case "SELL":
+            applySell(bucket, tx, qty, unitPrice, fee, fx);
+            break;
+          case "SPLIT":
+            applySplit(bucket, tx.splitRatio);
+            break;
+          case "DIVIDEND":
+          case "WHT":
+          case "FEE":
+            applyCashflow(bucket, tx.type, qty, unitPrice, fee, fx);
+            break;
+        }
 
-    bucket.lastExecutedAt = executedDate;
-    if (tx.accountName && !bucket.accountName) {
-      bucket.accountName = tx.accountName;
-    }
-  }
+        bucket.lastExecutedAt = executedDate;
+        if (tx.accountName && !bucket.accountName) {
+          bucket.accountName = tx.accountName;
+        }
+      }
 
-  const results: LedgerPositionState[] = [];
-  for (const bucket of buckets.values()) {
-    const avgUnitCostNative = bucket.heldQty.gt(ZERO)
-      ? bucket.costBasisNative.div(bucket.heldQty)
-      : ZERO;
-    const avgUnitCostPln = bucket.heldQty.gt(ZERO)
-      ? bucket.costBasisPln.div(bucket.heldQty)
-      : ZERO;
+      const results: LedgerPositionState[] = [];
+      for (const bucket of buckets.values()) {
+        const avgUnitCostNative = bucket.heldQty.gt(ZERO)
+          ? bucket.costBasisNative.div(bucket.heldQty)
+          : ZERO;
+        const avgUnitCostPln = bucket.heldQty.gt(ZERO)
+          ? bucket.costBasisPln.div(bucket.heldQty)
+          : ZERO;
 
-    results.push({
-      accountId: bucket.accountId,
-      accountName: bucket.accountName,
-      instrumentId: bucket.instrumentId,
-      currency: bucket.currency,
-      heldQty: bucket.heldQty,
-      costBasisNative: bucket.costBasisNative,
-      costBasisPln: bucket.costBasisPln,
-      avgUnitCostNative,
-      avgUnitCostPln,
-      realizedCapitalPnlPln: bucket.realizedCapitalPnlPln,
-      realizedPriceReturnPln: bucket.realizedPriceReturnPln,
-      realizedFxImpactPln: bucket.realizedFxImpactPln,
-      realizedCashflowNative: bucket.realizedCashflowNative,
-      realizedCashflowPln: bucket.realizedCashflowPln,
-      dividendGrossPln: bucket.dividendGrossPln,
-      whtPln: bucket.whtPln,
-      standaloneFeesPln: bucket.standaloneFeesPln,
-      lastExecutedAt: bucket.lastExecutedAt,
-    });
-  }
+        results.push({
+          accountId: bucket.accountId,
+          accountName: bucket.accountName,
+          instrumentId: bucket.instrumentId,
+          currency: bucket.currency,
+          heldQty: bucket.heldQty,
+          costBasisNative: bucket.costBasisNative,
+          costBasisPln: bucket.costBasisPln,
+          avgUnitCostNative,
+          avgUnitCostPln,
+          realizedCapitalPnlPln: bucket.realizedCapitalPnlPln,
+          realizedPriceReturnPln: bucket.realizedPriceReturnPln,
+          realizedFxImpactPln: bucket.realizedFxImpactPln,
+          realizedCashflowNative: bucket.realizedCashflowNative,
+          realizedCashflowPln: bucket.realizedCashflowPln,
+          dividendGrossPln: bucket.dividendGrossPln,
+          whtPln: bucket.whtPln,
+          standaloneFeesPln: bucket.standaloneFeesPln,
+          lastExecutedAt: bucket.lastExecutedAt,
+        });
+      }
 
-  return results;
+      return results;
+    },
+  );
 }
 
 /**

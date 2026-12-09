@@ -19,12 +19,21 @@ function isProtectedPagePath(pathname: string): boolean {
   );
 }
 
-function buildSafeCallbackUrl(request: NextRequest): string {
-  const pathWithQuery = `${request.nextUrl.pathname}${request.nextUrl.search}`;
-  if (!pathWithQuery.startsWith("/") || pathWithQuery.startsWith("//")) {
+export function buildSafeCallbackUrlFromPath(pathWithQuery: string): string {
+  if (
+    !pathWithQuery.startsWith("/") ||
+    pathWithQuery.startsWith("//") ||
+    pathWithQuery.startsWith("/\\")
+  ) {
     return "/dashboard";
   }
   return pathWithQuery;
+}
+
+function buildSafeCallbackUrl(request: NextRequest): string {
+  return buildSafeCallbackUrlFromPath(
+    `${request.nextUrl.pathname}${request.nextUrl.search}`,
+  );
 }
 
 export function proxy(request: NextRequest): NextResponse {

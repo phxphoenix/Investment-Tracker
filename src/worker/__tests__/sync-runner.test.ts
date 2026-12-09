@@ -249,4 +249,30 @@ describe("Background Market Sync Worker & /api/internal/sync (AC-23, AC-24)", ()
     expect(headerRes.status).toBe(200);
     expect(spy).toHaveBeenCalledTimes(2);
   });
+
+  it("skips POST /api/internal/sync cleanly when FF_BACKGROUND_SYNC_ENABLED=false (DEF-3)", async () => {
+    process.env.WORKER_SECRET = "super-secret-worker-token-value-1234";
+    const prevFlag = process.env.FF_BACKGROUND_SYNC_ENABLED;
+    process.env.FF_BACKGROUND_SYNC_ENABLED = "false";
+
+    try {
+      const req = new Request("http://localhost/api/internal/sync", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer super-secret-worker-token-value-1234",
+        },
+      });
+      const res = await internalSyncPost(req);
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { skipped: boolean; targetsCount: number };
+      expect(body.skipped).toBe(true);
+      expect(body.targetsCount).toBe(0);
+    } finally {
+      if (prevFlag === undefined) {
+        delete process.env.FF_BACKGROUND_SYNC_ENABLED;
+      } else {
+        process.env.FF_BACKGROUND_SYNC_ENABLED = prevFlag;
+      }
+    }
+  });
 });

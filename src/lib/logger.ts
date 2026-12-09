@@ -2,6 +2,16 @@ import { randomUUID } from "node:crypto";
 import pino from "pino";
 
 const REDACT_PATHS = [
+  "password",
+  "passwordHash",
+  "token",
+  "tokenHash",
+  "secret",
+  "totpSecret",
+  "consentToken",
+  "authorization",
+  "cookie",
+  "email",
   "req.headers.authorization",
   "req.headers.cookie",
   "headers.authorization",

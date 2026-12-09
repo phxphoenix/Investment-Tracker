@@ -71,14 +71,28 @@ export function hashClientIp(
 }
 
 export function extractClientIp(requestHeaders: Headers): string | null {
+  const realIp =
+    requestHeaders.get("cf-connecting-ip")?.trim() ||
+    requestHeaders.get("x-real-ip")?.trim();
+  if (realIp && realIp.length <= 64 && /^[a-fA-F0-9.:%]+$/.test(realIp)) {
+    return realIp;
+  }
+
   const forwarded = requestHeaders.get("x-forwarded-for");
   if (forwarded) {
-    const first = forwarded.split(",")[0]?.trim();
-    if (first) {
-      return first;
+    const hops = forwarded
+      .split(",")
+      .map((part) => part.trim())
+      .filter((part) => part.length > 0 && part.length <= 64 && /^[a-fA-F0-9.:%]+$/.test(part));
+    if (hops.length > 0) {
+      const trustedCountRaw = Number.parseInt(process.env.TRUSTED_PROXY_COUNT ?? "1", 10);
+      const trustedCount =
+        Number.isFinite(trustedCountRaw) && trustedCountRaw >= 1 ? trustedCountRaw : 1;
+      const targetIndex = Math.max(0, hops.length - trustedCount);
+      return hops[targetIndex] ?? null;
     }
   }
-  return requestHeaders.get("x-real-ip")?.trim() ?? null;
+  return null;
 }
 
 export function extractCookieValue(
@@ -331,9 +345,18 @@ export function resolveAdminPrincipal(
   };
 }
 
-async function resolveSessionFromHeaders(
+export async function resolveSessionFromHeaders(
   requestHeaders: Headers,
 ): Promise<AuthenticatedSessionContext | null> {
+  const cookieHeader = requestHeaders.get("cookie");
+  const hasSessionCookie = Boolean(
+    extractCookieValue(cookieHeader, "better-auth.session_token") ||
+      extractCookieValue(cookieHeader, "__Secure-better-auth.session_token"),
+  );
+  if (!hasSessionCookie) {
+    return null;
+  }
+
   const auth = getAuth();
   const sessionRes = await auth.api.getSession({ headers: requestHeaders });
   if (!sessionRes?.session || !sessionRes.user) {

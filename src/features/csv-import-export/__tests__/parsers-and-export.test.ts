@@ -502,4 +502,36 @@ describe("CSV/XLSX Parsers, Universal Round-Trip & Formula Neutralization (AC-12
       currency: "USD",
     });
   });
+
+  it("rejects .xlsx ZIP archives whose central directory uncompressed size exceeds 50 MB before ExcelJS load", () => {
+    const fileName = Buffer.from("xl/worksheets/sheet1.xml", "utf8");
+    const localHeader = Buffer.alloc(30 + fileName.length);
+    localHeader.writeUInt32LE(0x04034b50, 0);
+    localHeader.writeUInt16LE(fileName.length, 26);
+    fileName.copy(localHeader, 30);
+
+    const cdHeader = Buffer.alloc(46 + fileName.length);
+    cdHeader.writeUInt32LE(0x02014b50, 0);
+    cdHeader.writeUInt32LE(60 * 1024 * 1024, 24); // 60 MB uncompressed size
+    cdHeader.writeUInt16LE(fileName.length, 28);
+    fileName.copy(cdHeader, 46);
+
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(1, 8);
+    eocd.writeUInt16LE(1, 10);
+    eocd.writeUInt32LE(cdHeader.length, 12);
+    eocd.writeUInt32LE(localHeader.length, 16);
+
+    const zipBombBuffer = Buffer.concat([localHeader, cdHeader, eocd]);
+
+    expect(() =>
+      validateImportUpload({
+        filename: "zipbomb.xlsx",
+        mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        buffer: zipBombBuffer,
+        preset: "XTB",
+      }),
+    ).toThrowError(/50 MB/i);
+  });
 });

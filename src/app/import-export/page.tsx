@@ -11,6 +11,9 @@ export default async function ImportExportPage() {
   if (!user) {
     redirect("/login?callbackUrl=%2Fimport-export");
   }
+  if (user.status !== "ACTIVE") {
+    redirect("/login?error=suspended");
+  }
 
   let impersonation: ImpersonationBannerInfo | null = null;
   let adminConsentRequired = false;
